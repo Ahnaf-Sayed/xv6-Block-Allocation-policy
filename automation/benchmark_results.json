@@ -1,0 +1,11 @@
+{
+  "workload": "allocbench",
+  "First-Fit": {
+    "calls": 48,
+    "successes": 48,
+    "failures": 0,
+    "total_bits_examined": 49480,
+    "total_bitmap_blocks_accessed": 48,
+    "max_bits_examined": 1047
+  }
+}
