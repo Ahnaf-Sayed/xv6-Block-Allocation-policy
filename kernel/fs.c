@@ -26,6 +26,11 @@
 // only one device
 struct superblock sb;
 
+// Next-Fit allocation state.
+static struct spinlock nextfit_lock;
+static uint nextfit_cursor;
+
+
 // Cumulative block-allocation statistics.
 static struct spinlock allocstats_lock;
 static uint alloc_total_attempts;
@@ -51,6 +56,8 @@ void
 fsinit(int dev)
 {
   initlock(&allocstats_lock, "allocstats");
+  initlock(&nextfit_lock, "nextfit");
+  nextfit_cursor = 0;
   readsb(dev, &sb);
   if (sb.magic != FSMAGIC)
     panic("invalid file system");
@@ -77,57 +84,98 @@ bzero(int dev, int bno)
 static uint
 balloc(uint dev)
 {
-  int b, bi, m;
-  int bits_examined = 0;
-  int bitmap_blocks = 0;
+  int bi, m;
+  uint b, offset, bitmapno, last_bitmapno, start;
   uint calls, successes, failures, total_bits;
   uint total_bitmap_blocks, max_bits;
-  struct buf *bp;
+  int bits_examined = 0;
+  int bitmap_blocks = 0;
+  struct buf *bp = 0;
 
-  bp = 0;
-  for (b = 0; b < sb.size; b += BPB) {
-    bp = bread(dev, BBLOCK(b, sb));
-    bitmap_blocks++;
-    for (bi = 0; bi < BPB && b + bi < sb.size; bi++) {
-      bits_examined++;
-      m = 1 << (bi % 8);
-      if ((bp->data[bi / 8] & m) == 0) { // Is block free?
-        bp->data[bi / 8] |= m;           // Mark block in use.
-        log_write(bp);
+  // Read the last successful allocation position.
+  acquire(&nextfit_lock);
+  start = nextfit_cursor;
+  release(&nextfit_lock);
+
+  last_bitmapno = ~0U;
+
+  // Search forward, wrapping around once if necessary.
+  for (offset = 0; offset < sb.size; offset++) {
+    b = start + offset;
+    if (b >= sb.size)
+      b -= sb.size;
+
+    bitmapno = BBLOCK(b, sb);
+
+    // Read a bitmap block only when entering a different one.
+    if (bp == 0 || bitmapno != last_bitmapno) {
+      if (bp != 0)
         brelse(bp);
-        bzero(dev, b + bi);
-        acquire(&allocstats_lock);
-        alloc_total_attempts++;
-        alloc_successes++;
-        alloc_total_bits += bits_examined;
-        alloc_total_bitmap_blocks += bitmap_blocks;
-        if (bits_examined > alloc_max_bits)
-          alloc_max_bits = bits_examined;
 
-        calls = alloc_total_attempts;
-        successes = alloc_successes;
-        failures = alloc_failures;
-        total_bits = alloc_total_bits;
-        total_bitmap_blocks = alloc_total_bitmap_blocks;
-        max_bits = alloc_max_bits;
-        release(&allocstats_lock);
-
-        printk("balloc: bits=%d bitmap_blocks=%d success=1\n",
-               bits_examined, bitmap_blocks);
-        printk("balloc cumulative: calls=%d success=%d failures=%d total_bits=%d total_bitmap_blocks=%d max_bits=%d\n",
-               calls, successes, failures, total_bits,
-               total_bitmap_blocks, max_bits);
-        return b + bi;
-      }
+      bp = bread(dev, bitmapno);
+      last_bitmapno = bitmapno;
+      bitmap_blocks++;
     }
-    brelse(bp);
+
+    bi = b % BPB;
+    m = 1 << (bi % 8);
+    bits_examined++;
+
+    if ((bp->data[bi / 8] & m) == 0) {
+      // Mark the selected block as allocated.
+      bp->data[bi / 8] |= m;
+      log_write(bp);
+      brelse(bp);
+      bp = 0;
+
+      bzero(dev, b);
+
+      // Advance the cursor only after successful allocation.
+      acquire(&nextfit_lock);
+      nextfit_cursor = b + 1;
+      if (nextfit_cursor >= sb.size)
+        nextfit_cursor = 0;
+      release(&nextfit_lock);
+
+      // Update cumulative metrics.
+      acquire(&allocstats_lock);
+      alloc_total_attempts++;
+      alloc_successes++;
+      alloc_total_bits += bits_examined;
+      alloc_total_bitmap_blocks += bitmap_blocks;
+
+      if ((uint)bits_examined > alloc_max_bits)
+        alloc_max_bits = bits_examined;
+
+      calls = alloc_total_attempts;
+      successes = alloc_successes;
+      failures = alloc_failures;
+      total_bits = alloc_total_bits;
+      total_bitmap_blocks = alloc_total_bitmap_blocks;
+      max_bits = alloc_max_bits;
+      release(&allocstats_lock);
+
+      printk("balloc: bits=%d bitmap_blocks=%d success=1\n",
+             bits_examined, bitmap_blocks);
+      printk("balloc cumulative: calls=%d success=%d failures=%d total_bits=%d total_bitmap_blocks=%d max_bits=%d\n",
+             calls, successes, failures, total_bits,
+             total_bitmap_blocks, max_bits);
+
+      return b;
+    }
   }
+
+  if (bp != 0)
+    brelse(bp);
+
+  // Record a failed allocation.
   acquire(&allocstats_lock);
   alloc_total_attempts++;
   alloc_failures++;
   alloc_total_bits += bits_examined;
   alloc_total_bitmap_blocks += bitmap_blocks;
-  if (bits_examined > alloc_max_bits)
+
+  if ((uint)bits_examined > alloc_max_bits)
     alloc_max_bits = bits_examined;
 
   calls = alloc_total_attempts;
@@ -143,11 +191,11 @@ balloc(uint dev)
   printk("balloc cumulative: calls=%d success=%d failures=%d total_bits=%d total_bitmap_blocks=%d max_bits=%d\n",
          calls, successes, failures, total_bits,
          total_bitmap_blocks, max_bits);
+
   printk("balloc: out of blocks\n");
   return 0;
 }
 
-// Free a disk block.
 static void
 bfree(int dev, uint b)
 {
