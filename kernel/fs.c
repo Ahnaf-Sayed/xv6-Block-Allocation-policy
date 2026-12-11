@@ -82,46 +82,101 @@ balloc(uint dev)
   int bitmap_blocks = 0;
   uint calls, successes, failures, total_bits;
   uint total_bitmap_blocks, max_bits;
+  uint run_start, run_length;
+  uint worst_start, worst_length;
   struct buf *bp;
 
+retry:
   bp = 0;
-  for (b = 0; b < sb.size; b += BPB) {
-    bp = bread(dev, BBLOCK(b, sb));
-    bitmap_blocks++;
-    for (bi = 0; bi < BPB && b + bi < sb.size; bi++) {
-      bits_examined++;
-      m = 1 << (bi % 8);
-      if ((bp->data[bi / 8] & m) == 0) { // Is block free?
-        bp->data[bi / 8] |= m;           // Mark block in use.
-        log_write(bp);
+  run_length = 0;
+  worst_length = 0;
+  run_start = 0;
+  worst_start = 0;
+
+  // Scan the entire bitmap and find the largest free region.
+  for (b = 0; b < sb.size; b++) {
+    if (b % BPB == 0) {
+      if (bp != 0)
         brelse(bp);
-        bzero(dev, b + bi);
-        acquire(&allocstats_lock);
-        alloc_total_attempts++;
-        alloc_successes++;
-        alloc_total_bits += bits_examined;
-        alloc_total_bitmap_blocks += bitmap_blocks;
-        if (bits_examined > alloc_max_bits)
-          alloc_max_bits = bits_examined;
-
-        calls = alloc_total_attempts;
-        successes = alloc_successes;
-        failures = alloc_failures;
-        total_bits = alloc_total_bits;
-        total_bitmap_blocks = alloc_total_bitmap_blocks;
-        max_bits = alloc_max_bits;
-        release(&allocstats_lock);
-
-        printk("balloc: bits=%d bitmap_blocks=%d success=1\n",
-               bits_examined, bitmap_blocks);
-        printk("balloc cumulative: calls=%d success=%d failures=%d total_bits=%d total_bitmap_blocks=%d max_bits=%d\n",
-               calls, successes, failures, total_bits,
-               total_bitmap_blocks, max_bits);
-        return b + bi;
-      }
+      bp = bread(dev, BBLOCK(b, sb));
+      bitmap_blocks++;
     }
-    brelse(bp);
+
+    bi = b % BPB;
+    m = 1 << (bi % 8);
+    bits_examined++;
+
+    if ((bp->data[bi / 8] & m) == 0) {
+      if (run_length == 0)
+        run_start = b;
+      run_length++;
+    } else {
+      if (run_length > worst_length) {
+        worst_start = run_start;
+        worst_length = run_length;
+      }
+      run_length = 0;
+    }
   }
+
+  // Check the final free region.
+  if (run_length > worst_length) {
+    worst_start = run_start;
+    worst_length = run_length;
+  }
+
+  if (bp != 0) {
+    brelse(bp);
+    bp = 0;
+  }
+
+  if (worst_length == 0)
+    goto allocation_failed;
+
+  // Reserve the first block of the largest free region.
+  bp = bread(dev, BBLOCK(worst_start, sb));
+  bitmap_blocks++;
+  bi = worst_start % BPB;
+  m = 1 << (bi % 8);
+  bits_examined++;
+
+  // Retry if another allocator reserved this block during the scan.
+  if ((bp->data[bi / 8] & m) != 0) {
+    brelse(bp);
+    bp = 0;
+    goto retry;
+  }
+
+  bp->data[bi / 8] |= m;
+  log_write(bp);
+  brelse(bp);
+  bzero(dev, worst_start);
+
+  acquire(&allocstats_lock);
+  alloc_total_attempts++;
+  alloc_successes++;
+  alloc_total_bits += bits_examined;
+  alloc_total_bitmap_blocks += bitmap_blocks;
+  if (bits_examined > alloc_max_bits)
+    alloc_max_bits = bits_examined;
+
+  calls = alloc_total_attempts;
+  successes = alloc_successes;
+  failures = alloc_failures;
+  total_bits = alloc_total_bits;
+  total_bitmap_blocks = alloc_total_bitmap_blocks;
+  max_bits = alloc_max_bits;
+  release(&allocstats_lock);
+
+  printk("balloc Worst-Fit: selected=%d region_size=%d bits=%d bitmap_blocks=%d success=1\n",
+         worst_start, worst_length, bits_examined, bitmap_blocks);
+  printk("balloc cumulative: calls=%d success=%d failures=%d total_bits=%d total_bitmap_blocks=%d max_bits=%d\n",
+         calls, successes, failures, total_bits,
+         total_bitmap_blocks, max_bits);
+
+  return worst_start;
+
+allocation_failed:
   acquire(&allocstats_lock);
   alloc_total_attempts++;
   alloc_failures++;
@@ -138,7 +193,7 @@ balloc(uint dev)
   max_bits = alloc_max_bits;
   release(&allocstats_lock);
 
-  printk("balloc: bits=%d bitmap_blocks=%d success=0\n",
+  printk("balloc Worst-Fit: bits=%d bitmap_blocks=%d success=0\n",
          bits_examined, bitmap_blocks);
   printk("balloc cumulative: calls=%d success=%d failures=%d total_bits=%d total_bitmap_blocks=%d max_bits=%d\n",
          calls, successes, failures, total_bits,
