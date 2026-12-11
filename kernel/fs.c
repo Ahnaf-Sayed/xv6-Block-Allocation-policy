@@ -26,6 +26,15 @@
 // only one device
 struct superblock sb;
 
+// Cumulative block-allocation statistics.
+static struct spinlock allocstats_lock;
+static uint alloc_total_attempts;
+static uint alloc_successes;
+static uint alloc_failures;
+static uint alloc_total_bits;
+static uint alloc_total_bitmap_blocks;
+static uint alloc_max_bits;
+
 // Read the super block.
 static void
 readsb(int dev, struct superblock *sb)
@@ -41,6 +50,7 @@ readsb(int dev, struct superblock *sb)
 void
 fsinit(int dev)
 {
+  initlock(&allocstats_lock, "allocstats");
   readsb(dev, &sb);
   if (sb.magic != FSMAGIC)
     panic("invalid file system");
@@ -68,23 +78,71 @@ static uint
 balloc(uint dev)
 {
   int b, bi, m;
+  int bits_examined = 0;
+  int bitmap_blocks = 0;
+  uint calls, successes, failures, total_bits;
+  uint total_bitmap_blocks, max_bits;
   struct buf *bp;
 
   bp = 0;
   for (b = 0; b < sb.size; b += BPB) {
     bp = bread(dev, BBLOCK(b, sb));
+    bitmap_blocks++;
     for (bi = 0; bi < BPB && b + bi < sb.size; bi++) {
+      bits_examined++;
       m = 1 << (bi % 8);
       if ((bp->data[bi / 8] & m) == 0) { // Is block free?
         bp->data[bi / 8] |= m;           // Mark block in use.
         log_write(bp);
         brelse(bp);
         bzero(dev, b + bi);
+        acquire(&allocstats_lock);
+        alloc_total_attempts++;
+        alloc_successes++;
+        alloc_total_bits += bits_examined;
+        alloc_total_bitmap_blocks += bitmap_blocks;
+        if (bits_examined > alloc_max_bits)
+          alloc_max_bits = bits_examined;
+
+        calls = alloc_total_attempts;
+        successes = alloc_successes;
+        failures = alloc_failures;
+        total_bits = alloc_total_bits;
+        total_bitmap_blocks = alloc_total_bitmap_blocks;
+        max_bits = alloc_max_bits;
+        release(&allocstats_lock);
+
+        printk("balloc: bits=%d bitmap_blocks=%d success=1\n",
+               bits_examined, bitmap_blocks);
+        printk("balloc cumulative: calls=%d success=%d failures=%d total_bits=%d total_bitmap_blocks=%d max_bits=%d\n",
+               calls, successes, failures, total_bits,
+               total_bitmap_blocks, max_bits);
         return b + bi;
       }
     }
     brelse(bp);
   }
+  acquire(&allocstats_lock);
+  alloc_total_attempts++;
+  alloc_failures++;
+  alloc_total_bits += bits_examined;
+  alloc_total_bitmap_blocks += bitmap_blocks;
+  if (bits_examined > alloc_max_bits)
+    alloc_max_bits = bits_examined;
+
+  calls = alloc_total_attempts;
+  successes = alloc_successes;
+  failures = alloc_failures;
+  total_bits = alloc_total_bits;
+  total_bitmap_blocks = alloc_total_bitmap_blocks;
+  max_bits = alloc_max_bits;
+  release(&allocstats_lock);
+
+  printk("balloc: bits=%d bitmap_blocks=%d success=0\n",
+         bits_examined, bitmap_blocks);
+  printk("balloc cumulative: calls=%d success=%d failures=%d total_bits=%d total_bitmap_blocks=%d max_bits=%d\n",
+         calls, successes, failures, total_bits,
+         total_bitmap_blocks, max_bits);
   printk("balloc: out of blocks\n");
   return 0;
 }
